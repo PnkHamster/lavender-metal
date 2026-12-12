@@ -101,6 +101,7 @@ struct lbuf {
 	void * cpu;                     /* the process's mapping */
 	size_t len;
 	mach_vm_address_t map;
+	uint32_t tex;                   /* x00qd: a texture's buffer of its own: kept in the cache when freed */
 };
 
 static io_connect_t gConn;
@@ -233,8 +234,108 @@ slabAdd(void)
 	return NO;
 }
 
+/*
+ * x00qd: a texture's buffer of its own is kept when freed (CoreAnimation makes and drops textures all the time) and a
+ * new texture of the same size takes it back: already mapped and touched, no new pages for the process to fault in
+ * and no zeroing by the kernel. A Metal texture's first contents are undefined, so it is handed back as it was, once
+ * the GPU is done with what was submitted before it was freed.
+ */
+#define TEXCACHE_N      6
+#define TEXCACHE_BYTES  (64u << 20)
+
+static struct lbuf gTexCache[TEXCACHE_N];
+static uint32_t gTexCacheSeq[TEXCACHE_N];
+static size_t gTexCacheBytes;
+static uint32_t gTexCacheHits, gTexCacheMisses, gTexCachePuts;
+
+static BOOL
+texCacheTake(size_t len, struct lbuf * b)
+{
+	uint32_t seq = 0;
+	BOOL found = NO;
+
+	pthread_mutex_lock(&gPoolLock);
+	for (int i = 0; i < TEXCACHE_N; i++) {
+		if (gTexCache[i].handle != 0 && gTexCache[i].len == len) {
+			*b = gTexCache[i];
+			seq = gTexCacheSeq[i];
+			memset(&gTexCache[i], 0, sizeof(gTexCache[i]));
+			gTexCacheBytes -= len;
+			found = YES;
+			break;
+		}
+	}
+	if (found) {
+		gTexCacheHits++;
+	} else {
+		gTexCacheMisses++;
+	}
+	pthread_mutex_unlock(&gPoolLock);
+	if (found && seq != 0) {
+		lavWaitSeq(seq, 4);
+	}
+	return found;
+}
+
+/* YES: the cache has it now */
+static BOOL
+texCachePut(struct lbuf * b)
+{
+	struct lbuf drop[TEXCACHE_N];
+	int nd = 0, slot = -1;
+
+	if (b->len > TEXCACHE_BYTES / 2) {
+		return NO;
+	}
+	pthread_mutex_lock(&gPoolLock);
+	for (int i = 0; i < TEXCACHE_N; i++) {
+		if (gTexCache[i].handle == 0) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		slot = (int)(gTexCachePuts % TEXCACHE_N);   /* full: drop one */
+		drop[nd++] = gTexCache[slot];
+		gTexCacheBytes -= gTexCache[slot].len;
+		memset(&gTexCache[slot], 0, sizeof(gTexCache[slot]));
+	}
+	for (int i = 0; i < TEXCACHE_N && gTexCacheBytes + b->len > TEXCACHE_BYTES; i++) {
+		if (i != slot && gTexCache[i].handle != 0) {   /* over the byte cap: drop others */
+			drop[nd++] = gTexCache[i];
+			gTexCacheBytes -= gTexCache[i].len;
+			memset(&gTexCache[i], 0, sizeof(gTexCache[i]));
+		}
+	}
+	gTexCache[slot] = *b;
+	gTexCacheSeq[slot] = gLastSeq;
+	gTexCacheBytes += b->len;
+	gTexCachePuts++;
+	pthread_mutex_unlock(&gPoolLock);
+	for (int k = 0; k < nd; k++) {
+		lavBufFreeDirect(&drop[k]);
+	}
+	memset(b, 0, sizeof(*b));
+	return YES;
+}
+
+static BOOL lavBufNewEx(size_t len, struct lbuf * b, BOOL tex);
+
 static BOOL
 lavBufNew(size_t len, struct lbuf * b)
+{
+	return lavBufNewEx(len, b, NO);
+}
+
+/* x00qd: a texture's memory: not zeroed, and a buffer of its own may come from the cache */
+static BOOL
+lavBufNewTex(size_t len, struct lbuf * b)
+{
+	return lavBufNewEx(len, b, YES);
+}
+
+static BOOL
+lavBufNewEx(size_t len, struct lbuf * b, BOOL tex)
 {
 	uint32_t npages = (uint32_t)((len + POOL_PAGE - 1) / POOL_PAGE);
 
@@ -244,6 +345,17 @@ lavBufNew(size_t len, struct lbuf * b)
 	}
 	if ((size_t)npages * POOL_PAGE >= POOL_SLAB_BYTES / 2 || gConn == 0 || gStream.handle == 0) {
 		/* big (or the stream buffer, made before the pool is usable): its own */
+		if (tex && gConn != 0 && gStream.handle != 0) {
+			if (texCacheTake((size_t)npages * POOL_PAGE, b)) {
+				b->tex = 1;
+				return YES;
+			}
+			if (lavBufNewDirect((size_t)npages * POOL_PAGE, b)) {
+				b->tex = 1;
+				return YES;
+			}
+			return NO;
+		}
 		return lavBufNewDirect((size_t)npages * POOL_PAGE, b);
 	}
 	pthread_mutex_lock(&gPoolLock);
@@ -265,7 +377,9 @@ lavBufNew(size_t len, struct lbuf * b)
 			b->len = (size_t)npages * POOL_PAGE;
 			b->map = 0;
 			pthread_mutex_unlock(&gPoolLock);
-			memset(b->cpu, 0, b->len);
+			if (!tex) {
+				memset(b->cpu, 0, b->len);
+			}
 			return YES;
 		}
 		if (attempt == 0 && !slabAdd()) {
@@ -291,6 +405,9 @@ lavBufFree(struct lbuf * b)
 		memset(gSlabs[b->slab].used + b->page, 0, b->npages);
 		pthread_mutex_unlock(&gPoolLock);
 		memset(b, 0, sizeof(*b));
+		return;
+	}
+	if (b->tex && texCachePut(b)) {
 		return;
 	}
 	lavBufFreeDirect(b);

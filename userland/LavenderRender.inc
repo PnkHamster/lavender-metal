@@ -167,13 +167,12 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	st = STATE(o, struct texstate);
 	memset(st, 0, sizeof(*st));
 	pthread_mutex_lock(&gGPULock);
-	ok = lavBufNew((len + 4095) & ~(size_t)4095, &st->b);
+	ok = lavBufNewTex((len + 4095) & ~(size_t)4095, &st->b);   /* x00qd: not zeroed (undefined in Metal), may be reused */
 	pthread_mutex_unlock(&gGPULock);
 	if (!ok) {
 		[o release];
 		return nil;
 	}
-	memset(st->b.cpu, 0, st->b.len);
 	st->width = (uint32_t)w;
 	st->height = (uint32_t)h;
 	st->format = (uint32_t)fmt;
