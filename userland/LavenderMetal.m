@@ -689,7 +689,8 @@ deviceNewBuffer(__unused id self, __unused SEL _cmd, uint64_t length, uint64_t o
 	if (!ok) {
 		return nil;
 	}
-	memset(st->b.cpu, 0, st->b.len);
+	/* x00qd: no memset here. The memory is already zero (lavBufNew zeroes slab pages, the kernel zeroes pool and direct
+	 * buffers), and clearing write-combine GPU memory from the CPU cost backboardd 100 s at start. */
 	st->options = options;
 	return o;
 }

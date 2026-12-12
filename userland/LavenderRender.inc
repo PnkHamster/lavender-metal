@@ -984,7 +984,8 @@ readBlend(id desc, uint64_t index, struct lav5_blend * out)
  * compiled stages are kept in /var/tmp/lavmetal-cache, one file per vertex/fragment pair, keyed by the two metallibs and the
  * function names and by this plug-in build (the compiler changes with it).
  */
-#define PIPE_CACHE_DIR "/var/tmp/lavmetal-cache"
+/* x00qd: /var/tmp is emptied at every boot, and backboardd (mobile, sandboxed) may write only its own Caches directory */
+#define PIPE_CACHE_DIR "/var/mobile/Library/Caches/com.apple.backboardd"
 #define PIPE_CACHE_MAGIC 0x4c56433au
 
 static uint64_t
@@ -1025,7 +1026,7 @@ pipeCachePathSpec(struct fnstate * vs, struct fnstate * fs, const struct lavcc_u
 {
 	uint64_t h = pipeKeyHash(vs, fs, uvals, nuvals);
 
-	snprintf(path, n, PIPE_CACHE_DIR "/%016llx.pipe", (unsigned long long)h);
+	snprintf(path, n, PIPE_CACHE_DIR "/lavm-%016llx.pipe", (unsigned long long)h);
 }
 
 static BOOL
@@ -1122,8 +1123,7 @@ pipeCacheStoreSpec(struct fnstate * vs, struct fnstate * fs, const struct lavcc_
 	uint32_t magic = PIPE_CACHE_MAGIC;
 	FILE * f;
 
-	mkdir(PIPE_CACHE_DIR, 01777);
-	chmod(PIPE_CACHE_DIR, 01777);
+	(void)mkdir(PIPE_CACHE_DIR, 0755);     /* x00qd: backboardd's own directory: exists, keep its mode */
 	pipeCachePathSpec(vs, fs, uvals, nuvals, path, sizeof(path));
 	snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
 	f = fopen(tmp, "wb");
