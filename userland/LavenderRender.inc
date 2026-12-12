@@ -306,6 +306,7 @@ surfacePullIfDirty(struct texstate * t)
 		struct bufstate * bs = STATE(t->backingBuffer, struct bufstate);
 		size_t row = (size_t)t->width * t->bpp;
 
+		lavWaitAll(3);                  /* x00qd: a stream in flight may read the texture */
 		if (t->backingPitch < row) {
 			row = (size_t)t->backingPitch;
 		}
@@ -320,6 +321,7 @@ surfacePullIfDirty(struct texstate * t)
 	}
 	if (t->zeroCopy) {
 		if (!t->seedValid || IOSurfaceGetSeed(t->surface) != t->lastSeed) {
+			lavWaitAll(3);
 			lavSurfaceSync(t->surfaceId, 1);
 			t->lastSeed = IOSurfaceGetSeed(t->surface);
 			t->seedValid = YES;
@@ -327,6 +329,7 @@ surfacePullIfDirty(struct texstate * t)
 		return;
 	}
 	if (!t->seedValid || IOSurfaceGetSeed(t->surface) != t->lastSeed) {
+		lavWaitAll(3);
 		surfaceCopy(t, NO);
 	}
 }
@@ -2485,7 +2488,10 @@ drawBatchFlushImpl(struct draw_batch * b)
 		drawBatchReset(b);
 		return NO;
 	}
-	ok = lavSubmit(b->words, b->len + ep);
+	ok = lavSubmitCB(b->words, b->len + ep);
+	if (ok && gLastWasAsync) {
+		lavBytesRetire(gLastSeq);       /* x00qd: the next batch fills the next setBytes buffer */
+	}
 	b->total_submits++;
 	if (!ok) {
 		lavlog("draw batch (%u draws, %zu words) FAILED", b->draws, b->len + ep);
