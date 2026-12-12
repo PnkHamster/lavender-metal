@@ -1350,10 +1350,12 @@ static Class gLibraryClass, gFunctionClass, gPipelineClass, gComputeClass;
 static pthread_mutex_t gCCLock = PTHREAD_MUTEX_INITIALIZER;
 /*
  * The bytes setBytes: gave, for the dispatch or draw batch being run. x00qd: three buffers in turn, so that the CPU fills the
- * next one while the GPU may still read the last; each remembers the seq of the stream that used it.
+ * next one while the GPU may still read the last; each remembers the seq of the stream that used it. x00qd: 16 of them
+ * (1 MB each, made when first reached), so that the CPU does not wait for the GPU in the middle of a frame.
  */
-static struct lbuf gBytesRing[3];
-static uint32_t gBytesSeq[3];
+#define LAV_BYTES_RING 16
+static struct lbuf gBytesRing[LAV_BYTES_RING];
+static uint32_t gBytesSeq[LAV_BYTES_RING];
 static int gBytesCur;
 #define gBytes (gBytesRing[gBytesCur])
 
@@ -1361,7 +1363,7 @@ static void
 lavBytesRetire(uint32_t seq)
 {
 	gBytesSeq[gBytesCur] = seq;
-	gBytesCur = (gBytesCur + 1) % 3;
+	gBytesCur = (gBytesCur + 1) % LAV_BYTES_RING;
 	lavWaitSeq(gBytesSeq[gBytesCur], 5);
 	if (gBytesRing[gBytesCur].handle == 0) {
 		(void)lavBufNew(1048576, &gBytesRing[gBytesCur]);
