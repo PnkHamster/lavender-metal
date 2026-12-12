@@ -272,7 +272,8 @@ texCacheTake(size_t len, struct lbuf * b)
 
 	pthread_mutex_lock(&gPoolLock);
 	for (int i = 0; i < TEXCACHE_N; i++) {
-		if (gTexCache[i].handle != 0 && gTexCache[i].len == len) {
+		/* the service rounds up to its 16 KB page: what fits with less than that to spare */
+		if (gTexCache[i].handle != 0 && gTexCache[i].len >= len && gTexCache[i].len - len < 16384) {
 			if (gTexCacheSeq[i] != 0 && (int32_t)(gDoneSeq - gTexCacheSeq[i]) < 0) {
 				gLavStat[9]++;          /* the GPU may still use it: not now (no waiting under gGPULock) */
 				continue;
