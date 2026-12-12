@@ -118,6 +118,10 @@ static uint32_t parity(uint32_t v);
  * kernel's fence word carries each stream's seq, in order).
  */
 static BOOL gAsync;
+static BOOL gAsyncCommit;               /* x00qd step 2 (kLavInfo version >= 3): commit does not wait for the GPU */
+static dispatch_queue_t gDoneQueue;     /* finishes committed command buffers, in order */
+static pthread_mutex_t gDoneLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gDoneCond = PTHREAD_COND_INITIALIZER;
 static uint32_t gLastSeq, gDoneSeq;
 static BOOL gLastWasAsync;
 static pthread_t gCommitThread;
@@ -337,10 +341,14 @@ lavOpen(void)
 			memset(&info, 0, sizeof(info));
 			if (IOConnectCallStructMethod(gConn, kLavInfo, NULL, 0, &info, &isz) == KERN_SUCCESS && info.version >= 2) {
 				gAsync = YES;
+				if (info.version >= 3) {
+					gDoneQueue = dispatch_queue_create("lavmetal.done", DISPATCH_QUEUE_SERIAL);
+					gAsyncCommit = gDoneQueue != NULL;
+				}
 			}
 		}
-		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords), async streams %s",
-		    (unsigned long long)gStream.gpu, gMaxSubmitWords, gAsync ? "on" : "off");
+		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords), async streams %s, async commit %s",
+		    (unsigned long long)gStream.gpu, gMaxSubmitWords, gAsync ? "on" : "off", gAsyncCommit ? "on" : "off");
 	});
 	return gConn != 0 && gStream.handle != 0;
 }
@@ -400,7 +408,7 @@ lavSubmitEx(const uint32_t * words, size_t count, BOOL nowait)
 	gLastSeq = out.fence;
 	if (nowait) {
 		gLastWasAsync = YES;
-	} else {
+	} else if ((int32_t)(out.fence - gDoneSeq) > 0) {
 		gDoneSeq = out.fence;           /* in order: everything before it is done too */
 	}
 	return YES;
@@ -434,7 +442,9 @@ lavWaitSeq(uint32_t seq, uint32_t why)
 	if (kr != KERN_SUCCESS && fails++ < 8) {
 		lavlog("wait for stream %u (why %u): kr %#x", seq, why, kr);
 	}
-	gDoneSeq = seq;                         /* a failed wait means the GPU was reset: nothing older is pending either */
+	if ((int32_t)(seq - gDoneSeq) > 0) {
+		gDoneSeq = seq;                 /* a failed wait means the GPU was reset: nothing older is pending either */
+	}
 }
 
 static void
@@ -2425,6 +2435,36 @@ lavNowUs(void)
 }
 
 static void
+cbSetStatus(struct cbstate * st, int status)
+{
+	pthread_mutex_lock(&gDoneLock);
+	st->status = status;
+	pthread_cond_broadcast(&gDoneCond);
+	pthread_mutex_unlock(&gDoneLock);
+}
+
+/* x00qd step 2: what commit did after its streams, once the GPU has done them (on gDoneQueue) */
+static void
+cbFinish(id self, uint32_t seq)
+{
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	lavWaitSeq(seq, 2);
+	pthread_mutex_lock(&gGPULock);
+	cbSyncSurfaces(st);
+	pthread_mutex_unlock(&gGPULock);
+	cbFreeOps(st);
+	for (id d in st->drawables) {
+		((void (*)(id, SEL))objc_msgSend)(d, sel_registerName("present"));
+	}
+	[st->drawables removeAllObjects];
+	cbSetStatus(st, 4);                     /* Completed */
+	for (id h in st->handlers) {
+		((LavHandler)h)(self);
+	}
+}
+
+static void
 cbCommit(id self, __unused SEL _cmd)
 {
 	struct cbstate * st = STATE(self, struct cbstate);
@@ -2481,6 +2521,20 @@ cbCommit(id self, __unused SEL _cmd)
 	if (ok) {
 		ok = drawBatchFlush();
 	}
+	if (ok && gAsyncCommit) {
+		uint32_t seq = gLastSeq;
+
+		gInCommit = 0;
+		pthread_mutex_unlock(&gGPULock);
+		[self retain];
+		dispatch_async(gDoneQueue, ^{
+			@autoreleasepool {
+				cbFinish(self, seq);
+			}
+			[self release];
+		});
+		return;
+	}
 	lavWaitAll(2);                          /* x00qd: the command buffer completes before commit returns */
 	gInCommit = 0;
 	t1 = lavNowUs();
@@ -2506,7 +2560,7 @@ cbCommit(id self, __unused SEL _cmd)
 		}
 	}
 	[st->drawables removeAllObjects];
-	st->status = ok ? 4 : 5;                /* Completed or Error */
+	cbSetStatus(st, ok ? 4 : 5);            /* Completed or Error */
 	for (id h in st->handlers) {
 		((LavHandler)h)(self);
 	}
@@ -2518,9 +2572,16 @@ cbEnqueue(__unused id self, __unused SEL _cmd)
 }
 
 static void
-cbWait(__unused id self, __unused SEL _cmd)
+cbWait(id self, __unused SEL _cmd)
 {
-	/* commit runs everything before it returns */
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	/* x00qd step 2: a committed command buffer may still be on the GPU: until the done queue has finished it */
+	pthread_mutex_lock(&gDoneLock);
+	while (st->status >= 2 && st->status < 4) {
+		pthread_cond_wait(&gDoneCond, &gDoneLock);
+	}
+	pthread_mutex_unlock(&gDoneLock);
 }
 
 static void
@@ -2799,7 +2860,7 @@ registerObjectClasses(Class device)
 		ADD(gCommandBufferClass, "commit", cbCommit, "v@:");
 		ADD(gCommandBufferClass, "enqueue", cbEnqueue, "v@:");
 		ADD(gCommandBufferClass, "waitUntilCompleted", cbWait, "v@:");
-		ADD(gCommandBufferClass, "waitUntilScheduled", cbWait, "v@:");
+		ADD(gCommandBufferClass, "waitUntilScheduled", cbEnqueue, "v@:");   /* x00qd: scheduled once commit returns */
 		ADD(gCommandBufferClass, "addCompletedHandler:", cbAddHandler, "v@:@?");
 		ADD(gCommandBufferClass, "addScheduledHandler:", cbAddScheduled, "v@:@?");
 		ADD(gCommandBufferClass, "status", cbStatus, "Q@:");
