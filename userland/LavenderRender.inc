@@ -168,6 +168,15 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	memset(st, 0, sizeof(*st));
 	pthread_mutex_lock(&gGPULock);
 	ok = lavBufNewTex((len + 4095) & ~(size_t)4095, &st->b);   /* x00qd: not zeroed (undefined in Metal), may be reused */
+	if (ok) {
+		gLavStat[0]++;
+		if (st->b.slab < 0) {
+			gLavStat[2]++;
+		}
+	} else {
+		gLavStat[10]++;
+	}
+	lavStatSend();
 	pthread_mutex_unlock(&gGPULock);
 	if (!ok) {
 		[o release];
@@ -588,6 +597,10 @@ texDealloc(id self, __unused SEL _cmd)
 
 	if (!st->backingAlias && !st->zeroCopy && st->b.handle != 0) {
 		pthread_mutex_lock(&gGPULock);
+		gLavStat[1]++;
+		if (st->b.slab < 0) {
+			gLavStat[3]++;
+		}
 		lavBufFree(&st->b);
 		pthread_mutex_unlock(&gGPULock);
 	}

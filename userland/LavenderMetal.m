@@ -248,6 +248,22 @@ static uint32_t gTexCacheSeq[TEXCACHE_N];
 static size_t gTexCacheBytes;
 static uint32_t gTexCacheHits, gTexCacheMisses, gTexCachePuts;
 
+/* x00qd: counters for the service's report (selector 9): 0 textures made, 1 freed, 2 made with a buffer of their own,
+ * 3 such freed, 4 cache hits, 5 misses, 6 puts, 7 drops, 8 cache KB, 9 takes skipped (GPU busy), 10 refused */
+static uint32_t gLavStat[12];
+
+static void
+lavStatSend(void)
+{
+	static uint32_t n;
+
+	if ((n++ & 31) != 0 || gConn == 0) {
+		return;
+	}
+	gLavStat[8] = (uint32_t)(gTexCacheBytes >> 10);
+	(void)IOConnectCallStructMethod(gConn, 9, gLavStat, sizeof(gLavStat), NULL, NULL);
+}
+
 static BOOL
 texCacheTake(size_t len, struct lbuf * b)
 {
@@ -257,6 +273,10 @@ texCacheTake(size_t len, struct lbuf * b)
 	pthread_mutex_lock(&gPoolLock);
 	for (int i = 0; i < TEXCACHE_N; i++) {
 		if (gTexCache[i].handle != 0 && gTexCache[i].len == len) {
+			if (gTexCacheSeq[i] != 0 && (int32_t)(gDoneSeq - gTexCacheSeq[i]) < 0) {
+				gLavStat[9]++;          /* the GPU may still use it: not now (no waiting under gGPULock) */
+				continue;
+			}
 			*b = gTexCache[i];
 			seq = gTexCacheSeq[i];
 			memset(&gTexCache[i], 0, sizeof(gTexCache[i]));
@@ -267,13 +287,13 @@ texCacheTake(size_t len, struct lbuf * b)
 	}
 	if (found) {
 		gTexCacheHits++;
+		gLavStat[4]++;
 	} else {
 		gTexCacheMisses++;
+		gLavStat[5]++;
 	}
 	pthread_mutex_unlock(&gPoolLock);
-	if (found && seq != 0) {
-		lavWaitSeq(seq, 4);
-	}
+	(void)seq;
 	return found;
 }
 
@@ -311,6 +331,8 @@ texCachePut(struct lbuf * b)
 	gTexCacheSeq[slot] = gLastSeq;
 	gTexCacheBytes += b->len;
 	gTexCachePuts++;
+	gLavStat[6]++;
+	gLavStat[7] += (uint32_t)nd;
 	pthread_mutex_unlock(&gPoolLock);
 	for (int k = 0; k < nd; k++) {
 		lavBufFreeDirect(&drop[k]);
