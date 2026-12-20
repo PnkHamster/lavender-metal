@@ -130,6 +130,28 @@ static volatile int gInCommit;
 static void lavWaitSeq(uint32_t seq, uint32_t why);
 static void lavWaitAll(uint32_t why);
 
+/*
+ * x00qd step 3 (kLavInfo version >= 4, in backboardd only): -commit hands the command buffer to a thread of its own, which
+ * builds and submits its streams, so that the thread CoreAnimation renders on goes on at once. The service is told about both
+ * ends (selector 10: {0, ticket} handed over, {1, ticket} its streams are in the ring), and the display driver shows a frame
+ * only once everything that was handed over before its SwapEnd is in. What an operation uses is retained by the command buffer
+ * until the GPU is done. Nothing may wait for this thread with gGPULock held: the thread takes it.
+ */
+#define ENC_MAX 8u                      /* command buffers waiting at most; then -commit waits */
+struct encjob {
+	id cb;                          /* retained */
+	uint32_t ticket;
+	struct encjob * next;
+};
+static BOOL gEncOn;                     /* set once, in lavOpen */
+static pthread_mutex_t gEncLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gEncWork = PTHREAD_COND_INITIALIZER, gEncIdle = PTHREAD_COND_INITIALIZER;
+static struct encjob * gEncHead, * gEncTail;
+static uint32_t gEncQueued, gEncDone;   /* tickets: the last one handed over, the last one submitted */
+static int gEncStarted;                 /* 0 not yet, 1 running, -1 could not be made */
+static pthread_t gEncThread, gEncOwner;  /* the thread; the one that committed first (CoreAnimation's render thread) */
+static void encDrain(void);
+
 static BOOL
 lavBufNewDirect(size_t len, struct lbuf * b)
 {
@@ -250,7 +272,7 @@ static uint32_t gTexCacheHits, gTexCacheMisses, gTexCachePuts;
 
 /* x00qd: counters for the service's report (selector 9): 0 textures made, 1 freed, 2 made with a buffer of their own,
  * 3 such freed, 4 cache hits, 5 misses, 6 puts, 7 drops, 8 cache KB, 9 takes skipped (GPU busy), 10 refused */
-static uint32_t gLavStat[12];
+static uint32_t gLavStat[16];           /* 11 waitUntilScheduled, 12 command buffers handed over, 13 waits for the encode thread, 14 commits that waited for room */
 
 static void
 lavStatSend(void)
@@ -484,11 +506,13 @@ lavOpen(void)
 				if (info.version >= 3) {
 					gDoneQueue = dispatch_queue_create("lavmetal.done", DISPATCH_QUEUE_SERIAL);
 					gAsyncCommit = gDoneQueue != NULL;
+					gEncOn = gAsyncCommit && info.version >= 4 && strcmp(getprogname(), "backboardd") == 0;
 				}
 			}
 		}
-		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords), async streams %s, async commit %s",
-		    (unsigned long long)gStream.gpu, gMaxSubmitWords, gAsync ? "on" : "off", gAsyncCommit ? "on" : "off");
+		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords), async streams %s, async commit %s, encode thread %s",
+		    (unsigned long long)gStream.gpu, gMaxSubmitWords, gAsync ? "on" : "off", gAsyncCommit ? "on" : "off",
+		    gEncOn ? "on" : "off");
 	});
 	return gConn != 0 && gStream.handle != 0;
 }
@@ -906,9 +930,7 @@ deviceNewBuffer(__unused id self, __unused SEL _cmd, uint64_t length, uint64_t o
 	}
 	st = STATE(o, struct bufstate);
 	memset(st, 0, sizeof(*st));
-	pthread_mutex_lock(&gGPULock);
-	ok = lavBufNew((size_t)length, &st->b);
-	pthread_mutex_unlock(&gGPULock);
+	ok = lavBufNew((size_t)length, &st->b);         /* x00qd: gPoolLock is enough; gGPULock is held for a whole encode */
 	if (!ok) {
 		return nil;
 	}
@@ -956,9 +978,7 @@ bufferDealloc(id self, __unused SEL _cmd)
 	struct bufstate * st = STATE(self, struct bufstate);
 	struct objc_super sup = { self, class_getSuperclass(gBufferClass) };
 
-	pthread_mutex_lock(&gGPULock);
 	lavBufFree(&st->b);
-	pthread_mutex_unlock(&gGPULock);
 	if (st->deallocator != NULL) {
 		st->deallocator(st->nocopyPtr, (NSUInteger)st->nocopyLen);
 		Block_release(st->deallocator);
@@ -2174,16 +2194,13 @@ makePipeline(id function, NSError ** err)
 	if (codelen < (size_t)k.nwords * 4) {
 		codelen = (size_t)k.nwords * 4;
 	}
-	pthread_mutex_lock(&gGPULock);
 	if (!lavBufNew((codelen + 4095) & ~(size_t)4095, &ps->code)) {
-		pthread_mutex_unlock(&gGPULock);
 		lavcc_kernel_free(&ps->k);
 		ps->function = nil;
 		lavError(err, @"MTLLibraryErrorDomain", "no memory for the code");
 		[o release];
 		return nil;
 	}
-	pthread_mutex_unlock(&gGPULock);
 	memset(ps->code.cpu, 0, ps->code.len);
 	memcpy(ps->code.cpu, k.words, (size_t)k.nwords * 4);
 	ps->function = [function retain];
@@ -2236,9 +2253,7 @@ pipeDealloc(id self, __unused SEL _cmd)
 	struct pipestate * st = STATE(self, struct pipestate);
 	struct objc_super sup = { self, class_getSuperclass(gPipelineClass) };
 
-	pthread_mutex_lock(&gGPULock);
 	lavBufFree(&st->code);
-	pthread_mutex_unlock(&gGPULock);
 	lavcc_kernel_free(&st->k);
 	[st->function release];
 	[st->label release];
@@ -2606,18 +2621,15 @@ cbFinish(id self, uint32_t seq)
 	}
 }
 
+/* what -commit does: the streams of the recorded operations, on the thread that called it or on the encode thread */
 static void
-cbCommit(id self, __unused SEL _cmd)
+cbEncode(id self)
 {
 	struct cbstate * st = STATE(self, struct cbstate);
 	BOOL ok = YES;
 	uint64_t t0, t1, t2;
 	static uint32_t perfLog;
 
-	if (st->status >= 2) {
-		return;
-	}
-	st->status = 2;                         /* Committed */
 	for (id h in st->scheduled) {
 		((LavHandler)h)(self);
 	}
@@ -2708,8 +2720,178 @@ cbCommit(id self, __unused SEL _cmd)
 	}
 }
 
+/* tell the service how far the encode thread is (selector 10) */
+static void
+encMark(uint32_t done, uint32_t ticket)
+{
+	uint32_t w[2] = { done, ticket };
+
+	(void)IOConnectCallStructMethod(gConn, 10, w, sizeof(w), NULL, NULL);
+}
+
+static void *
+encMain(__unused void * arg)
+{
+	pthread_setname_np("lavmetal.encode");
+	for (;;) {
+		struct encjob * j;
+
+		pthread_mutex_lock(&gEncLock);
+		while (gEncHead == NULL) {
+			pthread_cond_wait(&gEncWork, &gEncLock);
+		}
+		j = gEncHead;
+		gEncHead = j->next;
+		if (gEncHead == NULL) {
+			gEncTail = NULL;
+		}
+		pthread_mutex_unlock(&gEncLock);
+		@autoreleasepool {
+			cbEncode(j->cb);
+		}
+		encMark(1, j->ticket);
+		pthread_mutex_lock(&gEncLock);
+		gEncDone = j->ticket;
+		pthread_cond_broadcast(&gEncIdle);
+		pthread_mutex_unlock(&gEncLock);
+		@autoreleasepool {
+			[j->cb release];
+		}
+		free(j);
+	}
+	return NULL;
+}
+
+/* gEncLock held. The thread runs like the one that commits first (CoreAnimation's render thread), and not below it. */
+static void
+encStart(void)
+{
+	pthread_attr_t at;
+	struct sched_param sp;
+	int policy = SCHED_OTHER, e;
+
+	memset(&sp, 0, sizeof(sp));
+	if (pthread_getschedparam(pthread_self(), &policy, &sp) != 0 || sp.sched_priority < 54) {
+		sp.sched_priority = 54;
+	}
+	if (sp.sched_priority > 60) {
+		sp.sched_priority = 60;
+	}
+	pthread_attr_init(&at);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&at, 4u << 20);       /* a pipeline may be compiled on it */
+	pthread_attr_setinheritsched(&at, PTHREAD_EXPLICIT_SCHED);
+	pthread_attr_setschedpolicy(&at, policy);
+	pthread_attr_setschedparam(&at, &sp);
+	e = pthread_create(&gEncThread, &at, encMain, NULL);
+	pthread_attr_destroy(&at);
+	gEncOwner = pthread_self();
+	gEncStarted = e == 0 ? 1 : -1;
+	lavlog("encode thread: %s (error %d, policy %d, priority %d)", e == 0 ? "started" : "NOT started", e, policy, sp.sched_priority);
+}
+
+/* until everything handed over so far is in the ring (never with gGPULock held) */
+static void
+encDrain(void)
+{
+	uint32_t t;
+
+	if (!gEncOn) {
+		return;
+	}
+	pthread_mutex_lock(&gEncLock);
+	if (gEncStarted == 1 && !pthread_equal(pthread_self(), gEncThread)) {
+		t = gEncQueued;
+		if ((int32_t)(gEncDone - t) < 0) {
+			gLavStat[13]++;
+		}
+		while ((int32_t)(gEncDone - t) < 0) {
+			pthread_cond_wait(&gEncIdle, &gEncLock);
+		}
+	}
+	pthread_mutex_unlock(&gEncLock);
+}
+
+/* NO: the caller encodes it itself */
+static BOOL
+encHandOver(id self)
+{
+	struct encjob * j = calloc(1, sizeof(*j));
+	uint32_t ticket;
+
+	if (j == NULL) {
+		encDrain();                     /* in order */
+		return NO;
+	}
+	pthread_mutex_lock(&gEncLock);
+	if (gEncStarted == 0) {
+		encStart();
+	}
+	if (gEncStarted < 0) {
+		pthread_mutex_unlock(&gEncLock);
+		free(j);
+		return NO;
+	}
+	if (!pthread_equal(pthread_self(), gEncThread)) {
+		if (gEncQueued - gEncDone >= ENC_MAX) {
+			gLavStat[14]++;
+		}
+		while (gEncQueued - gEncDone >= ENC_MAX) {
+			pthread_cond_wait(&gEncIdle, &gEncLock);
+		}
+	}
+	ticket = ++gEncQueued;
+	j->cb = [self retain];
+	j->ticket = ticket;
+	if (gEncTail != NULL) {
+		gEncTail->next = j;
+	} else {
+		gEncHead = j;
+	}
+	gEncTail = j;
+	gLavStat[12]++;
+	pthread_cond_signal(&gEncWork);
+	pthread_mutex_unlock(&gEncLock);
+	encMark(0, ticket);                     /* before this thread's SwapEnd; the service takes the marks in any order */
+	return YES;
+}
+
+static void
+cbCommit(id self, __unused SEL _cmd)
+{
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	if (st->status >= 2) {
+		return;
+	}
+	st->status = 2;                         /* Committed */
+	if (gEncOn && encHandOver(self)) {
+		return;
+	}
+	cbEncode(self);
+}
+
 static void
 cbEnqueue(__unused id self, __unused SEL _cmd)
+{
+}
+
+/*
+ * CoreAnimation calls it between -commit and SwapEnd. For a frame the display driver does that wait, so the render thread goes
+ * on; any other thread (a snapshot another process may read next) waits until the streams are in the ring.
+ */
+static void
+cbWaitScheduled(__unused id self, __unused SEL _cmd)
+{
+	gLavStat[11]++;
+	if (gEncStarted == 1 && !pthread_equal(pthread_self(), gEncOwner)) {
+		encDrain();
+	}
+}
+
+/* CoreAnimation sends it to every command buffer; without a method of its own each one went through an NSInvocation */
+static void
+cbSetProtection(__unused id self, __unused SEL _cmd, __unused uint64_t options)
 {
 }
 
@@ -3002,7 +3184,8 @@ registerObjectClasses(Class device)
 		ADD(gCommandBufferClass, "commit", cbCommit, "v@:");
 		ADD(gCommandBufferClass, "enqueue", cbEnqueue, "v@:");
 		ADD(gCommandBufferClass, "waitUntilCompleted", cbWait, "v@:");
-		ADD(gCommandBufferClass, "waitUntilScheduled", cbEnqueue, "v@:");   /* x00qd: scheduled once commit returns */
+		ADD(gCommandBufferClass, "waitUntilScheduled", cbWaitScheduled, "v@:");
+		ADD(gCommandBufferClass, "setProtectionOptions:", cbSetProtection, "v@:Q");
 		ADD(gCommandBufferClass, "addCompletedHandler:", cbAddHandler, "v@:@?");
 		ADD(gCommandBufferClass, "addScheduledHandler:", cbAddScheduled, "v@:@?");
 		ADD(gCommandBufferClass, "status", cbStatus, "Q@:");

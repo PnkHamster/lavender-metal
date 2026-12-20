@@ -166,7 +166,6 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	}
 	st = STATE(o, struct texstate);
 	memset(st, 0, sizeof(*st));
-	pthread_mutex_lock(&gGPULock);
 	ok = lavBufNewTex((len + 4095) & ~(size_t)4095, &st->b);   /* x00qd: not zeroed (undefined in Metal), may be reused */
 	if (ok) {
 		gLavStat[0]++;
@@ -177,7 +176,6 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 		gLavStat[10]++;
 	}
 	lavStatSend();
-	pthread_mutex_unlock(&gGPULock);
 	if (!ok) {
 		[o release];
 		return nil;
@@ -314,6 +312,7 @@ surfacePullIfDirty(struct texstate * t)
 		struct bufstate * bs = STATE(t->backingBuffer, struct bufstate);
 		size_t row = (size_t)t->width * t->bpp;
 
+		encDrain();
 		lavWaitAll(3);                  /* x00qd: a stream in flight may read the texture */
 		if (t->backingPitch < row) {
 			row = (size_t)t->backingPitch;
@@ -329,6 +328,7 @@ surfacePullIfDirty(struct texstate * t)
 	}
 	if (t->zeroCopy) {
 		if (!t->seedValid || IOSurfaceGetSeed(t->surface) != t->lastSeed) {
+			encDrain();
 			lavWaitAll(3);
 			lavSurfaceSync(t->surfaceId, 1);
 			t->lastSeed = IOSurfaceGetSeed(t->surface);
@@ -337,6 +337,7 @@ surfacePullIfDirty(struct texstate * t)
 		return;
 	}
 	if (!t->seedValid || IOSurfaceGetSeed(t->surface) != t->lastSeed) {
+		encDrain();
 		lavWaitAll(3);
 		surfaceCopy(t, NO);
 	}
@@ -545,9 +546,7 @@ bufferNewTexture(id self, __unused SEL _cmd, id desc, uint64_t offset, uint64_t 
 		size_t len = pitch * (size_t)h;
 		BOOL ok;
 
-		pthread_mutex_lock(&gGPULock);
 		ok = lavBufNew((len + 4095u) & ~(size_t)4095u, &st->b);
-		pthread_mutex_unlock(&gGPULock);
 		if (!ok) {
 			[o release];
 			return nil;
@@ -596,13 +595,11 @@ texDealloc(id self, __unused SEL _cmd)
 	struct objc_super sup = { self, class_getSuperclass(gTextureClass) };
 
 	if (!st->backingAlias && !st->zeroCopy && st->b.handle != 0) {
-		pthread_mutex_lock(&gGPULock);
 		gLavStat[1]++;
 		if (st->b.slab < 0) {
 			gLavStat[3]++;
 		}
 		lavBufFree(&st->b);
-		pthread_mutex_unlock(&gGPULock);
 	}
 	[st->parentTex release];
 	[st->backingBuffer release];
@@ -931,12 +928,7 @@ codeBufLocked(struct lbuf * b, const struct lav5_kernel * k)
 static BOOL
 codeBuf(struct lbuf * b, const struct lav5_kernel * k)
 {
-	BOOL ok;
-
-	pthread_mutex_lock(&gGPULock);
-	ok = codeBufLocked(b, k);
-	pthread_mutex_unlock(&gGPULock);
-	return ok;
+	return codeBufLocked(b, k);
 }
 
 /* Metal's MTLVertexFormat to an a5xx one: float, float2, float3, float4, uchar4Normalized */
@@ -1336,14 +1328,12 @@ rpDealloc(id self, __unused SEL _cmd)
 	struct objc_super sup = { self, class_getSuperclass(gRenderPipeClass) };
 
 	lavdbg("render pipeline freed (code handles %u, %u)", st->vcode.handle, st->fcode.handle);
-	pthread_mutex_lock(&gGPULock);
 	if (st->vcode.handle != 0) {
 		lavBufFree(&st->vcode);
 	}
 	if (st->fcode.handle != 0) {
 		lavBufFree(&st->fcode);
 	}
-	pthread_mutex_unlock(&gGPULock);
 	lavcc_stage_free(&st->vs);
 	lavcc_stage_free(&st->fs);
 	[st->vfn release];
