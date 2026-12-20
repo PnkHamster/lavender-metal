@@ -1117,8 +1117,9 @@ struct op {
 
 struct cbstate {
 	id queue;
-	NSMutableArray * handlers;
+	NSMutableArray * handlers;      /* this and the next: gCbLock */
 	NSMutableArray * scheduled;
+	BOOL handlersRun, scheduledRun; /* taken to be run: one that is added from then on runs at once */
 	NSMutableArray * drawables;     /* presentDrawable: */
 	struct op * ops;
 	size_t nops, cap;
@@ -2573,6 +2574,47 @@ runDispatch(struct op * op)
 
 typedef void (^LavHandler)(id);
 
+/*
+ * x00qd: CoreAnimation adds scheduled handlers after the commit too (MetalContext::flush sends -commitAndWaitUntilSubmitted, and
+ * _MTLCommandBuffer's answers NO after its -commit: then flush adds its submitted callbacks), while the encode thread may be
+ * running the list. A list is taken once, under the lock, and run without it; a handler that comes later runs on its caller.
+ */
+static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+cbAddBlock(id self, NSMutableArray ** list, BOOL * run, id block)
+{
+	id b = [block copy];
+	BOOL late;
+
+	pthread_mutex_lock(&gCbLock);
+	late = *run;
+	if (!late) {
+		[*list addObject:b];
+	}
+	pthread_mutex_unlock(&gCbLock);
+	if (late) {
+		((LavHandler)b)(self);
+	}
+	[b release];
+}
+
+static void
+cbRunBlocks(id self, NSMutableArray ** list, BOOL * run)
+{
+	NSMutableArray * a;
+
+	pthread_mutex_lock(&gCbLock);
+	a = *list;
+	*list = nil;
+	*run = YES;
+	pthread_mutex_unlock(&gCbLock);
+	for (id h in a) {
+		((LavHandler)h)(self);
+	}
+	[a release];
+}
+
 static void cbSyncSurfaces(struct cbstate * st);
 static BOOL runClear(struct op * op);
 static BOOL runCopyTex(struct op * op);
@@ -2616,9 +2658,7 @@ cbFinish(id self, uint32_t seq)
 	}
 	[st->drawables removeAllObjects];
 	cbSetStatus(st, 4);                     /* Completed */
-	for (id h in st->handlers) {
-		((LavHandler)h)(self);
-	}
+	cbRunBlocks(self, &st->handlers, &st->handlersRun);
 }
 
 /* what -commit does: the streams of the recorded operations, on the thread that called it or on the encode thread */
@@ -2630,9 +2670,6 @@ cbEncode(id self)
 	uint64_t t0, t1, t2;
 	static uint32_t perfLog;
 
-	for (id h in st->scheduled) {
-		((LavHandler)h)(self);
-	}
 	st->status = 3;                         /* Scheduled */
 	pthread_mutex_lock(&gGPULock);
 	gCommitThread = pthread_self();
@@ -2680,6 +2717,7 @@ cbEncode(id self)
 
 		gInCommit = 0;
 		pthread_mutex_unlock(&gGPULock);
+		cbRunBlocks(self, &st->scheduled, &st->scheduledRun);
 		[self retain];
 		dispatch_async(gDoneQueue, ^{
 			@autoreleasepool {
@@ -2707,6 +2745,7 @@ cbEncode(id self)
 		}
 	}
 	pthread_mutex_unlock(&gGPULock);
+	cbRunBlocks(self, &st->scheduled, &st->scheduledRun);
 	cbFreeOps(st);
 	if (ok) {
 		for (id d in st->drawables) {
@@ -2715,9 +2754,7 @@ cbEncode(id self)
 	}
 	[st->drawables removeAllObjects];
 	cbSetStatus(st, ok ? 4 : 5);            /* Completed or Error */
-	for (id h in st->handlers) {
-		((LavHandler)h)(self);
-	}
+	cbRunBlocks(self, &st->handlers, &st->handlersRun);
 }
 
 /* tell the service how far the encode thread is (selector 10) */
@@ -2911,13 +2948,17 @@ cbWait(id self, __unused SEL _cmd)
 static void
 cbAddHandler(id self, __unused SEL _cmd, id block)
 {
-	[STATE(self, struct cbstate)->handlers addObject:[[block copy] autorelease]];
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	cbAddBlock(self, &st->handlers, &st->handlersRun, block);
 }
 
 static void
 cbAddScheduled(id self, __unused SEL _cmd, id block)
 {
-	[STATE(self, struct cbstate)->scheduled addObject:[[block copy] autorelease]];
+	struct cbstate * st = STATE(self, struct cbstate);
+
+	cbAddBlock(self, &st->scheduled, &st->scheduledRun, block);
 }
 
 static uint64_t
